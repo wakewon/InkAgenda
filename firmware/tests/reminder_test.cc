@@ -1,4 +1,6 @@
 #include "common/reminder_cache.h"
+#include "common/reminders.h"
+#include "boards/zectrix-s3-epaper-4.2/ssd2683_fast_bw.h"
 #include "common/time_zone.h"
 #include <algorithm>
 #include <cassert>
@@ -9,7 +11,52 @@
 #include <unistd.h>
 
 using namespace reminder;
+static void TestNoticeDwell() {
+    constexpr int64_t second = 1000000;
+    ssd2683_fast_bw::ColorFrameClock glass;
+    constexpr std::array presets{10, 30, 60, 120, 180, 300, 600, 0};
+    assert(kDefaultHoldSeconds == 120);
+    int current = 0;
+    for (int preset : presets) {
+        assert(NextHoldSeconds(current) == preset && HoldSecondsFromStorage(preset) == preset);
+        current = preset;
+    }
+    for (int s = -1; s <= 601; ++s)
+        assert(ValidHoldSeconds(s) == (std::find(presets.begin(), presets.end(), s) != presets.end()));
+    assert(HoldSecondsFromStorage(90) == 120 && HoldSecondsFromStorage(150) == 180);
+    for (int s : {210, 240, 270}) assert(HoldSecondsFromStorage(s) == 300);
+    for (int s : {-1, 11, 330, 599, 601}) assert(HoldSecondsFromStorage(s) == kDefaultHoldSeconds);
+    glass.Track(1);
+    const auto old = glass.Frame();
+    // A second alarm arrives while the old snapshot is still being sent.
+    glass.Track(2);
+    glass.Presented(old, 100 * second);
+    assert(!NoticeExpired(glass.Started(2), 500 * second, 30));
+    const auto latest = glass.Frame();
+    // A 23-second full refresh outlasts the 10-second preset. It can close
+    // at completion, but input must still target the notice during the waveform.
+    assert(!NoticeExpired(glass.Started(latest), 532 * second, 10));
+    glass.Presented(latest, 510 * second);
+    assert(NoticeExpired(glass.Started(latest), 533 * second, 10));
+    assert(!NoticeExpired(glass.Started(latest), 533 * second, 30));
+    glass.Track(latest);
+    glass.Presented(latest, 535 * second);  // status redraw during dwell
+    for (int s : kTimedHoldSeconds) {
+        assert(!NoticeExpired(glass.Started(latest), (510+s)*second-1, s));
+        assert(NoticeExpired(glass.Started(latest), (510+s)*second, s));
+    }
+    assert(!NoticeExpired(glass.Started(latest), 86400 * second, 0));
+    glass.Track(3);  // manually navigating back to the first alarm is a new frame
+    assert(!glass.Started(3) && !glass.Started(latest));
+    glass.Presented(3, 600 * second);
+    assert(NoticeExpired(glass.Started(3), 720 * second, kDefaultHoldSeconds));
+    glass.Track(0);  // dismissed before another queued refresh starts
+    glass.Presented(3, 730 * second);
+    assert(!glass.Started(3) && !glass.Started(0));
+}
+
 int main() {
+    TestNoticeDwell();
     planner::Task night{1,20261231,1430,"跨年夜班"};
     night.end_date = 20270101; night.end_minutes = 120;
     planner::Task point{2,20270101,30,"检查阀门"};

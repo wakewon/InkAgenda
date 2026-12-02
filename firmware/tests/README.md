@@ -28,6 +28,8 @@ c++ -std=c++20 -fsanitize=address,undefined -pthread \
 ```
 
 Coverage includes all 21,824 glyphs, day/week/month selection and completion,
+in-place checks and undo through fast redraws, newest-first settlement at color recovery,
+and overdue completions crossing week and month boundaries,
 cross-day deduplication, unfocused page entry, long-UP deselection, idle return to today,
 deadline extension, disappearing tasks, empty lists, settings focus, help rendering and
 single / grouped reminders with long titles and cross-year end times. Month grids cover
@@ -231,6 +233,8 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -pthread \
   -o /tmp/note4c_reminder_test
 /tmp/note4c_reminder_test
 ```
+
+The reminder screen tests cover the 10-second to 10-minute presets, button cycling, migration of retired settings, and indefinite hold. A short dwell may expire during a native-colour waveform. The tests check that the notice stays active through that waveform and that a newer alert gets its own timer. The browser suite checks all eight labels and saves and reloads each choice, including a retry after a failed write.
 
 The fixture covers a cross-year overnight event containing two simultaneous
 point reminders, the 24-hour prefetch boundary, the late-delivery limit, silent
