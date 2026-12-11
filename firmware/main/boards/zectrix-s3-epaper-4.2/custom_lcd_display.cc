@@ -1,8 +1,10 @@
 #include <stdio.h>
 #include <cstring>
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 
+#include <esp_attr.h>
 #include <esp_log.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
@@ -75,6 +77,37 @@ static constexpr uint32_t kFastByControlBusyMs = 10000;
 
 #undef ESP_LOGI
 #define ESP_LOGI(tag, fmt, ...) ((void)0)
+
+// Full-colour windows run since the last whole-screen colour refresh. A frame
+// that wakes for a reminder or a status change and sleeps again would
+// otherwise start every count at zero and never reach the whole-screen
+// refresh, so the count survives deep sleep. Any other reset forces a
+// whole-screen baseline first, which clears it.
+struct RetainedColorWindows {
+    uint32_t magic;
+    uint32_t count;
+    uint32_t check;
+};
+static_assert(std::is_trivially_default_constructible_v<RetainedColorWindows>,
+              "a default initializer would overwrite the retained copy on every boot");
+RTC_NOINIT_ATTR static RetainedColorWindows s_color_windows;
+static constexpr uint32_t kColorWindowsMagic = 0x4E345057;  // "N4PW"
+#if CONFIG_ZECTRIX_EPD_FAST_BW
+static constexpr uint32_t kColorWindowPercent = CONFIG_ZECTRIX_EPD_COLOR_WINDOW_PERCENT;
+static constexpr uint32_t kColorWindowsMax = CONFIG_ZECTRIX_EPD_COLOR_WINDOW_MAX_IN_A_ROW;
+#else
+static constexpr uint32_t kColorWindowPercent = 0;
+static constexpr uint32_t kColorWindowsMax = 1;
+#endif
+
+static uint32_t ColorWindowsInARow() {
+    const auto &r = s_color_windows;
+    return r.magic == kColorWindowsMagic && r.check == (r.count ^ kColorWindowsMagic) ? r.count : 0;
+}
+
+static void SetColorWindowsInARow(uint32_t count) {
+    s_color_windows = {kColorWindowsMagic, count, count ^ kColorWindowsMagic};
+}
 
 // --------------------
 // Rect helpers
@@ -499,6 +532,7 @@ bool CustomLcdDisplay::AdoptFramebufferIfOnGlass(uint32_t timeout_ms) {
         if (on_glass) {
             memcpy(prev_buffer, buffer, n);
             prev_buffer_synced = true;
+            AdoptGlassFrameAsFastStateLocked(buffer);
         }
     }
     UnlockFramebuffer();
@@ -626,7 +660,7 @@ void CustomLcdDisplay::CompleteFullColorRefreshLocked() {
 }
 
 void CustomLcdDisplay::RequestFastBwRefresh(
-    ssd2683_fast_bw::RecoveryMode recovery_mode, ssd2683_fast_bw::MenuFrame menu) {
+    ssd2683_fast_bw::RecoveryMode recovery_mode, ssd2683_fast_bw::MenuFrame menu, bool preflash) {
 #if !CONFIG_ZECTRIX_EPD_FAST_BW
     RequestUrgentRefresh();
     return;
@@ -657,11 +691,12 @@ void CustomLcdDisplay::RequestFastBwRefresh(
     fast_bw_refresh_requested_ = true;
     if (menu == ssd2683_fast_bw::MenuFrame::Outside) {
         menu_refresh_window_ = {};
-        menu_preflash_requested_ = false;
     } else {
         menu_refresh_window_.Note(esp_timer_get_time());
-        if (menu == ssd2683_fast_bw::MenuFrame::Entry) menu_preflash_requested_ = true;
     }
+    // Sticky until the snapshot: a status update queued behind a page change
+    // shares its frame, and must not cancel the preflash that frame needs.
+    if (menu == ssd2683_fast_bw::MenuFrame::Entry || preflash) preflash_requested_ = true;
     refresh_in_progress = true;
     ArmIdleFullRefreshLocked(xTaskGetTickCount(), recovery_mode);
     const uint32_t kick_ms = (next_kick_ms_ > 0) ? next_kick_ms_ : kFourColorSampleIntervalMs;
@@ -778,7 +813,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         bool force_full = false;
         bool fast_bw = false;
         bool idle_full = false;
-        bool menu_entry = false;
+        bool preflash = false;
         Rect r = {0, 0, 0, 0};
 
         xSemaphoreTake(dirty_mutex, portMAX_DELAY);
@@ -934,8 +969,8 @@ void CustomLcdDisplay::refresh_task_loop() {
 #endif
         // The snapshot includes all cursor movements received during the cooldown.
         // A subsequent key can request another frame without erasing this entry intent.
-        menu_entry = menu_preflash_requested_;
-        menu_preflash_requested_ = false;
+        preflash = preflash_requested_;
+        preflash_requested_ = false;
         sending_frame_ = true;
         const auto color_frame = color_clock_.Frame();
         last_snapshot_us_ = esp_timer_get_time();
@@ -958,7 +993,7 @@ void CustomLcdDisplay::refresh_task_loop() {
         }
 
         // 快速退出：没有任何变化
-        if (result.diff_bits == 0 && !force_full && !idle_full && !menu_entry) {
+        if (result.diff_bits == 0 && !force_full && !idle_full && !preflash) {
             tiny_diff_streak = 0;
             tiny_diff_accum_bits = 0;
             tiny_diff_first_tick = 0;
@@ -1098,10 +1133,49 @@ void CustomLcdDisplay::refresh_task_loop() {
             } else if (partial_since_full >= 10) {
                 full_reason = "partial_refresh_limit";
             }
-            ESP_LOGW(TAG, "[FULL_COLOR] start reason=%s", full_reason);
-            ESP_LOGI(TAG, "[REFRESH] Performing FULL refresh");
-            EPD_Init();
-            EPD_Display();
+            using ssd2683_fast_bw::ColorPlan;
+            auto color_plan = ColorPlan::Screen;
+            auto window = ssd2683_fast_bw::WholeScreen(Width, Height);
+            const uint32_t screen_pixels = static_cast<uint32_t>(Width) * Height;
+            const uint32_t windows_in_a_row = ColorWindowsInARow();
+#if CONFIG_ZECTRIX_EPD_FAST_BW
+            if (IsFourColorPanel() && prev_buffer && prev_buffer_synced) {
+                // Outside fast_debt_, fast_by_glass_ is the native colour on
+                // the glass, so the debt plus whatever the new frame changes
+                // there is all a colour waveform has to cover.
+                const bool glass_known = fast_by_cache_valid_.load(std::memory_order_acquire);
+                const auto region = glass_known
+                    ? ssd2683_fast_bw::WindowUnion(
+                          fast_debt_, ssd2683_fast_bw::DiffWindow(fast_by_glass_, tx_buf, Width, Height))
+                    : window;
+                color_plan = ssd2683_fast_bw::PlanColorRefresh(
+                    glass_known, region, screen_pixels, kColorWindowPercent, windows_in_a_row,
+                    kColorWindowsMax);
+                window = region;
+            }
+#endif
+            const unsigned window_permille =
+                static_cast<unsigned>(static_cast<uint64_t>(window.Pixels()) * 1000U / screen_pixels);
+            if (color_plan == ColorPlan::Skip) {
+                ESP_LOGW(TAG, "[FULL_COLOR] skip reason=%s: the glass already shows the frame in colour",
+                         full_reason);
+            } else if (color_plan == ColorPlan::Window) {
+                ESP_LOGW(TAG, "[FULL_COLOR] start reason=%s window x=%d y=%d w=%d h=%d (%u.%u%%) %u/%u",
+                         full_reason, window.x0, window.y0, window.x1 - window.x0 + 1,
+                         window.y1 - window.y0 + 1, window_permille / 10, window_permille % 10,
+                         static_cast<unsigned>(windows_in_a_row + 1),
+                         static_cast<unsigned>(kColorWindowsMax));
+                EPD_Init();
+                EPD_DisplayWindow(window);
+                SetColorWindowsInARow(windows_in_a_row + 1);
+            } else {
+                ESP_LOGW(TAG, "[FULL_COLOR] start reason=%s screen (changes cover %u.%u%%, windows in a row %u)",
+                         full_reason, window_permille / 10, window_permille % 10,
+                         static_cast<unsigned>(windows_in_a_row));
+                EPD_Init();
+                EPD_Display();
+                SetColorWindowsInARow(0);
+            }
 
             partial_since_full = 0;
             xSemaphoreTake(dirty_mutex, portMAX_DELAY);
@@ -1116,7 +1190,7 @@ void CustomLcdDisplay::refresh_task_loop() {
             stat_fast_bw++;
             const char *plan = "none";
             uint32_t changed_pixels = 0;
-            const bool fast_ok = RunFastByRefresh(&plan, &changed_pixels, menu_entry);
+            const bool fast_ok = RunFastByRefresh(&plan, &changed_pixels, preflash);
             if (fast_ok) {
                 const TickType_t fast_bw_completed = xTaskGetTickCount();
                 xSemaphoreTake(dirty_mutex, portMAX_DELAY);
@@ -1202,26 +1276,68 @@ void CustomLcdDisplay::spi_gpio_init() {
     int dc   = lcd_spi_data.dc;
     int busy = lcd_spi_data.busy;
 
-    // A previous deep-sleep cycle deliberately retained reset low while panel
-    // power was off. Release that per-pin hold before reconfiguring the bus.
-    gpio_hold_dis(static_cast<gpio_num_t>(rst));
+    // A previous deep-sleep cycle left the panel lines parked and held.
+    // Release those per-pin holds before reconfiguring the bus.
+    for (int pin : {rst, dc, cs}) gpio_hold_dis(static_cast<gpio_num_t>(pin));
     gpio_config_t gpio_conf = {};
     gpio_conf.intr_type     = GPIO_INTR_DISABLE;
     gpio_conf.mode          = GPIO_MODE_OUTPUT;
     gpio_conf.pin_bit_mask  = (0x1ULL << rst) | (0x1ULL << dc) | (0x1ULL << cs);
     gpio_conf.pull_down_en  = GPIO_PULLDOWN_DISABLE;
-    gpio_conf.pull_up_en    = GPIO_PULLUP_ENABLE;
+    // No internal pull-ups on panel lines: the supply is cut between
+    // waveforms, and a pull-up there back-powers the controller through its
+    // ESD diodes or, against a line held low, draws ~70 uA all through deep
+    // sleep. The lines are driven whenever the panel is powered.
+    gpio_conf.pull_up_en    = GPIO_PULLUP_DISABLE;
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
 
+    // BUSY has no external pull-up; EPD_PowerOn() gives it one while the
+    // panel can drive it.
     gpio_conf.mode         = GPIO_MODE_INPUT;
     gpio_conf.pin_bit_mask = (0x1ULL << busy);
     ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&gpio_conf));
 
-    // The supply remains off until a waveform is requested.
-    set_rst_0();
     KeepPinDrivenInLightSleep(rst);
     KeepPinDrivenInLightSleep(cs);
     KeepPinDrivenInLightSleep(dc);
+    // The supply remains off until a waveform is requested. Park now as
+    // well: a wake that draws nothing must not sleep again with MOSI or SCK
+    // left to the SPI peripheral's idle level.
+    ParkPanelPins();
+}
+
+void CustomLcdDisplay::ParkPanelPins() {
+    const int mosi = lcd_spi_data.mosi, scl = lcd_spi_data.scl;
+    const int pins[] = {lcd_spi_data.rst, lcd_spi_data.dc, lcd_spi_data.cs, mosi, scl};
+    for (int pin : pins) gpio_hold_dis(static_cast<gpio_num_t>(pin));
+    if (!panel_pins_parked_) {
+        // MOSI and SCK leave the SPI peripheral for plain GPIO outputs; an
+        // idle SPI line can rest high.
+        gpio_config_t park = {};
+        park.intr_type    = GPIO_INTR_DISABLE;
+        park.mode         = GPIO_MODE_OUTPUT;
+        park.pin_bit_mask = (0x1ULL << mosi) | (0x1ULL << scl);
+        park.pull_down_en = GPIO_PULLDOWN_DISABLE;
+        park.pull_up_en   = GPIO_PULLUP_DISABLE;
+        ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&park));
+        panel_pins_parked_ = true;
+    }
+    // Held, so the levels survive light sleep and, with the commit's
+    // gpio_deep_sleep_hold_en(), deep sleep.
+    for (int pin : pins) {
+        gpio_set_level(static_cast<gpio_num_t>(pin), 0);
+        gpio_hold_en(static_cast<gpio_num_t>(pin));
+    }
+    gpio_pullup_dis(static_cast<gpio_num_t>(lcd_spi_data.busy));
+}
+
+void CustomLcdDisplay::ReleasePanelPins() {
+    for (int pin : {lcd_spi_data.rst, lcd_spi_data.dc, lcd_spi_data.cs, lcd_spi_data.mosi, lcd_spi_data.scl})
+        gpio_hold_dis(static_cast<gpio_num_t>(pin));
+    if (panel_pins_parked_) {
+        spi_port_init();  // Frees and re-creates the bus, routing MOSI/SCK back.
+        panel_pins_parked_ = false;
+    }
 }
 
 void CustomLcdDisplay::spi_port_init() {
@@ -1489,13 +1605,21 @@ void CustomLcdDisplay::EPD_TurnOnDisplay() {
 
 
 void CustomLcdDisplay::EPD_PowerOn() {
+    ReleasePanelPins();
     gpio_hold_dis((gpio_num_t)lcd_spi_data.power);
     gpio_set_level((gpio_num_t)lcd_spi_data.power, 1);
     gpio_hold_en((gpio_num_t)lcd_spi_data.power);
+    gpio_pullup_en(static_cast<gpio_num_t>(lcd_spi_data.busy));
+    // Idle bus levels once the controller is supplied. Reset stays asserted
+    // until the init sequence pulses it.
+    set_cs_1();
+    set_dc_1();
 }
 
 void CustomLcdDisplay::EPD_PowerOff(){
-    set_rst_0();
+    // Drive every line low before cutting 3V3_EPD, so nothing feeds the
+    // unpowered controller.
+    ParkPanelPins();
     gpio_hold_dis((gpio_num_t)lcd_spi_data.power);
     gpio_set_level((gpio_num_t)lcd_spi_data.power, 0);
     gpio_hold_en((gpio_num_t)lcd_spi_data.power);
@@ -1742,12 +1866,31 @@ void CustomLcdDisplay::AdoptFullColorFrameAsFastState() {
     // included -- so a small update after a full-colour refresh is one
     // waveform over the changed pixels, never a takeover of the whole frame.
     memcpy(fast_by_glass_, tx_buf, lcd_spi_data.buffer_len);
+    fast_debt_ = {};
     fast_by_singles_since_pair_ = 0;
     fast_by_cache_valid_.store(true, std::memory_order_release);
 #endif
 }
 
-bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool menu_entry) {
+void CustomLcdDisplay::AdoptGlassFrameAsFastStateLocked(const uint8_t* frame) {
+#if CONFIG_ZECTRIX_EPD_FAST_BW
+    if (!IsFourColorPanel() || !frame || !fast_by_glass_) return;
+    // A deep-sleep wake whose rebuilt frame matches the CRC the commit left:
+    // that CRC is recorded only with no fast debt, so the glass shows exactly
+    // this frame in native colour. Without this, the first fast update of
+    // every wake was a ~5.5 s takeover pair for unknown glass, where a
+    // differential single over the changed pixels takes ~1.5 s.
+    memcpy(fast_by_glass_, frame, lcd_spi_data.buffer_len);
+    fast_debt_ = {};
+    fast_by_singles_since_pair_ = 0;
+    fast_by_cache_valid_.store(true, std::memory_order_release);
+    ESP_LOGW(TAG, "[FAST_BY] retained frame is on glass; fast cache adopted");
+#else
+    (void)frame;
+#endif
+}
+
+bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool preflash_requested) {
 #if !CONFIG_ZECTRIX_EPD_FAST_BW
     *plan_name = "disabled";
     *changed_pixels = 0;
@@ -1791,8 +1934,13 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
     fast_by_last_waveform_ms_ = 0;
 
     // The low bit of each 2bpp pixel identifies native red or white. A normal
-    // single waveform holds unchanged pixels, including lettering in those inks.
-    const bool preflash = ssd2683_fast_bw::MenuNeedsPreflash(menu_entry, cache_valid, glass_colors);
+    // single waveform holds unchanged pixels, including lettering in those
+    // inks: after a page change the old page's white paper and red marks stay
+    // native around the new page's fast yellow and black, and the old text
+    // shows as pale fast yellow on white. A frame identical to the glass needs
+    // nothing at all.
+    const bool preflash = changed > 0 &&
+                          ssd2683_fast_bw::NeedsPreflash(preflash_requested, cache_valid, glass_colors);
     const auto plan = preflash ? ssd2683_fast_bw::FastByPlan::InverseRestore : ssd2683_fast_bw::PlanFastByUpdate(
         cache_valid, changed, static_cast<uint32_t>(Width) * Height,
         CONFIG_ZECTRIX_EPD_FAST_BY_PAGE_CHANGE_PERCENT,
@@ -1801,6 +1949,15 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
         // A pair starts from the black/yellow reduction of the glass, like
         // the vendor driver's.
         BuildFastByMask(fast_by_glass_, fast_by_state_);
+    }
+    // Colour debt: a single drives or holds only pixels whose glass colour
+    // differs from the frame, and each of them is left in black/yellow --
+    // including a native yellow held under new white. A pair drives them all.
+    if (plan == ssd2683_fast_bw::FastByPlan::InverseRestore) {
+        fast_debt_ = ssd2683_fast_bw::WholeScreen(Width, Height);
+    } else {
+        fast_debt_ = ssd2683_fast_bw::WindowUnion(
+            fast_debt_, ssd2683_fast_bw::DiffWindow(fast_by_glass_, tx_buf, Width, Height));
     }
     bool ok = true;
     bool glass_is_target = false;
@@ -1832,7 +1989,7 @@ bool CustomLcdDisplay::RunFastByRefresh(const char **plan_name, uint32_t *change
             }
             break;
         case ssd2683_fast_bw::FastByPlan::InverseRestore:
-            *plan_name = preflash ? "menu_preflash" : (cache_valid ? "inverse_restore" : "takeover_pair");
+            *plan_name = preflash ? "preflash" : (cache_valid ? "inverse_restore" : "takeover_pair");
             // fast_by_target_ is reused as the inverted frame, then rebuilt.
             for (size_t i = 0; i < mask_bytes; ++i) {
                 fast_by_target_[i] = static_cast<uint8_t>(~fast_by_target_[i]);
@@ -2015,6 +2172,29 @@ void CustomLcdDisplay::EPD_Display() {
     EPD_TurnOnDisplay();
 }
 
+void CustomLcdDisplay::EPD_DisplayWindow(const ssd2683_fast_bw::ColorWindow &win) {
+    const int row_bytes = (Width * 2 + 7) >> 3;
+    const uint16_t bounds[4] = {static_cast<uint16_t>(win.x0), static_cast<uint16_t>(win.x1),
+                                static_cast<uint16_t>(win.y0), static_cast<uint16_t>(win.y1)};
+    EPD_SendCommand(0x83);  // PTLW: HRST, HRED, VRST, VRED, PMODE
+    for (const uint16_t bound : bounds) {
+        EPD_SendData(static_cast<uint8_t>((bound >> 8) & 0x01));
+        EPD_SendData(static_cast<uint8_t>(bound & 0xFF));
+    }
+    EPD_SendData(0x01);
+    EPD_SendCommand(0x10);  // DTM: the window's pixels only
+    read_busy();
+    const int first_byte = win.x0 / 4;
+    const int window_bytes = (win.x1 - win.x0 + 1) / 4;
+    for (int y = win.y0; y <= win.y1; ++y) {
+        writeBytes(tx_buf + y * row_bytes + first_byte, window_bytes);
+        if ((y % 16) == 15) {
+            vTaskDelay(1);
+        }
+    }
+    EPD_TurnOnDisplay();
+}
+
 bool CustomLcdDisplay::DisplayRaw4ColorImage(const uint8_t* data, size_t len, int width, int height) {
     if (!IsFourColorPanel() || data == nullptr || width != Width || height != Height) {
         return false;
@@ -2046,6 +2226,7 @@ bool CustomLcdDisplay::DisplayRaw4ColorImage(const uint8_t* data, size_t len, in
     // and is not the framebuffer the glass CRC would describe.
     fast_by_cache_valid_.store(false, std::memory_order_release);
     glass_frame_crc_.store(0, std::memory_order_release);
+    SetColorWindowsInARow(0);
     EPD_Init();
     EPD_SendCommand(0x10);   // DTM1 Write, raw SSD2683 2bpp stream
     read_busy();

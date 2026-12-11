@@ -10,6 +10,7 @@
 #include "common/almanac.h"
 #include "common/time_zone.h"
 #include "common/voice_settings.h"
+#include "common/rc_drift.h"
 
 #include "boards/zectrix-s3-epaper-4.2/custom_lcd_display.h"
 #include "boards/zectrix-s3-epaper-4.2/config.h"
@@ -61,14 +62,15 @@ constexpr int kSettingsTimeZoneIndex = 2;
 constexpr int kSettingsReminderSoundIndex = 4;
 constexpr int kSettingsReminderVolumeIndex = 6;
 constexpr int kSettingsReminderHoldIndex = 7;
-constexpr int kSettingsOutlookIndex = 8;
-constexpr int kSettingsOfficialIndex = 9;
-constexpr int kSettingsSlideshowIndex = 11;
-constexpr int kSettingsBoardIndex = 12;
-constexpr int kSettingsNetworkSyncIndex = 14;
-constexpr int kSettingsWifiIndex = 15;
-constexpr int kSettingsHttpServerIndex = 16;
-constexpr int kSettingsLanIpIndex = 17;
+constexpr int kSettingsNextDayIndex = 8;
+constexpr int kSettingsOutlookIndex = 9;
+constexpr int kSettingsOfficialIndex = 10;
+constexpr int kSettingsSlideshowIndex = 12;
+constexpr int kSettingsBoardIndex = 13;
+constexpr int kSettingsNetworkSyncIndex = 15;
+constexpr int kSettingsWifiIndex = 16;
+constexpr int kSettingsHttpServerIndex = 17;
+constexpr int kSettingsLanIpIndex = 18;
 
 const char* ReminderSoundLabel(reminder::Sound sound) {
     switch (sound) {
@@ -87,6 +89,12 @@ std::string ReminderHoldLabel(int seconds) {
     if (!seconds) return "不自动收起";
     if (seconds < 60) return std::to_string(seconds) + " 秒";
     return std::to_string(seconds / 60) + " 分钟";
+}
+std::string NextDayLabel(int minute) {
+    if (minute < 0) return "关闭";
+    char label[16];
+    snprintf(label, sizeof(label), "%02d:%02d 起", minute / 60, minute % 60);
+    return label;
 }
 constexpr uint32_t kRetainedMagic = 0x4E344355;  // "N4CU" (layout v6, RTC_NOINIT)
 constexpr int64_t kPlannerAwakeUs = 45LL * 1000 * 1000;
@@ -368,6 +376,7 @@ bool RetainedRecordValid(const Record& record, uint32_t magic) {
 
 void SealRetainedSchedule() { SealRetained(s_retained_schedule); }
 
+
 ui::PersistentDisplayMetadata RetainedDisplayMetadata() {
     ui::PersistentDisplayMetadata metadata;
     memcpy(&metadata, s_retained_schedule.display_metadata, sizeof(metadata));
@@ -539,7 +548,8 @@ int StoredUtcOffsetMinutes() {
     return time_zone::ValidOffset(stored) ? stored : time_zone::kDefaultOffsetMinutes;
 }
 
-void InitializeLocalClockFromRtc() {
+// True when the PCF8563 set the system clock.
+bool InitializeLocalClockFromRtc() {
     // The PCF8563 keeps local wall-clock time, so the offset has to be in
     // place before mktime() turns it back into an epoch.
     time_zone::Apply(StoredUtcOffsetMinutes());
@@ -548,25 +558,93 @@ void InitializeLocalClockFromRtc() {
         struct tm local = {};
         if (ValidClockTime(time(nullptr), local)) {
             WriteSystemTimeToRtc("Retained system clock");
-            return;
+            return false;
         }
         s_rtc_write_state = 0;
     }
     auto* rtc = ZectrixGetRtc();
-    if (!rtc) return;
+    if (!rtc) return false;
     struct tm rtc_tm = {};
     if (!rtc->GetTime(rtc_tm) || rtc_tm.tm_year + 1900 < 2020) {
         ESP_LOGW(kTag, "RTC time unavailable or invalid; midnight scheduling deferred");
-        return;
+        return false;
     }
     rtc_tm.tm_isdst = -1;
     const time_t rtc_epoch = mktime(&rtc_tm);
-    if (rtc_epoch <= 0) return;
+    if (rtc_epoch <= 0) return false;
     const timeval tv{.tv_sec = rtc_epoch, .tv_usec = 0};
     settimeofday(&tv, nullptr);
     ESP_LOGI(kTag, "System clock restored from PCF8563: date_key=%d",
              CurrentLocalDateKey());
+    return true;
 }
+
+// How fast the deep-sleep timer runs against the wall clock (common/rc_drift.h).
+// The commit stamps both clocks; the next wake, once the PCF8563 has restored
+// the wall clock, turns the two elapsed times into one sample. Survives deep
+// sleep and resets; a power loss starts again from unity.
+struct RetainedRcDrift {
+    uint32_t magic;
+    uint32_t size;
+    int64_t commit_rtc_us;   // 0: no commit since the last sample
+    int64_t commit_wall_us;
+    int32_t rc_per_wall_ppm;
+    uint32_t samples;
+    uint32_t checksum;
+};
+static_assert(std::is_trivially_default_constructible_v<RetainedRcDrift>,
+              "RTC_NOINIT storage must not get a startup constructor");
+constexpr uint32_t kRcDriftMagic = 0x4E345244;  // "N4RD"
+RTC_NOINIT_ATTR RetainedRcDrift s_rc_drift;
+
+int64_t WallClockUs() {
+    timeval tv{};
+    gettimeofday(&tv, nullptr);
+    return static_cast<int64_t>(tv.tv_sec) * 1000000 + tv.tv_usec;
+}
+
+int64_t RcPerWallPpm() {
+    return RetainedRecordValid(s_rc_drift, kRcDriftMagic) ? s_rc_drift.rc_per_wall_ppm : rc_drift::kUnity;
+}
+
+// `measure`: a deep-sleep wake whose wall clock the PCF8563 has just set.
+void SampleRcDrift(bool measure) {
+    auto& drift = s_rc_drift;
+    if (!RetainedRecordValid(drift, kRcDriftMagic)) {
+        drift = {};
+        drift.magic = kRcDriftMagic;
+        drift.size = sizeof(drift);
+        drift.rc_per_wall_ppm = static_cast<int32_t>(rc_drift::kUnity);
+        measure = false;
+    }
+    const int64_t commit_rtc = drift.commit_rtc_us, commit_wall = drift.commit_wall_us;
+    drift.commit_rtc_us = drift.commit_wall_us = 0;  // One sample per commit.
+    if (measure && commit_rtc > 0 && commit_wall > 0) {
+        const int64_t rc_elapsed = NowRtcUs() - commit_rtc;
+        const int64_t wall_elapsed = WallClockUs() - commit_wall;
+        const int64_t sample = rc_drift::SamplePpm(rc_elapsed, wall_elapsed);
+        if (sample) {
+            drift.rc_per_wall_ppm = static_cast<int32_t>(rc_drift::Blend(drift.rc_per_wall_ppm, drift.samples, sample));
+            ++drift.samples;
+        }
+        ESP_LOGI(kTag, "RC drift: slept %lld s wall, %lld s rc, sample=%lld ppm, estimate=%ld ppm (%lu samples)",
+                 static_cast<long long>(wall_elapsed / 1000000), static_cast<long long>(rc_elapsed / 1000000),
+                 static_cast<long long>(sample), static_cast<long>(drift.rc_per_wall_ppm),
+                 static_cast<unsigned long>(drift.samples));
+    }
+    SealRetained(drift);
+}
+
+void StampRcDriftCommit() {
+    auto& drift = s_rc_drift;
+    if (!RetainedRecordValid(drift, kRcDriftMagic)) return;
+    struct tm local = {};
+    const bool wall_valid = ValidClockTime(time(nullptr), local);
+    drift.commit_rtc_us = wall_valid ? NowRtcUs() : 0;
+    drift.commit_wall_us = wall_valid ? WallClockUs() : 0;
+    SealRetained(drift);
+}
+
 
 std::string FormatMinutesLabel(int minutes) {
     if (minutes <= 0) return "关闭";
@@ -730,7 +808,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
     }
     auto& board = Board::GetInstance();
     RuntimeGuardNoteProgress(RuntimeGuardPhase::Initializing);
-    InitializeLocalClockFromRtc();
+    SampleRcDrift(InitializeLocalClockFromRtc() && deep_sleep_wake);
     reminder::LoadSettings();
     outlook::Init();
     official::Init();
@@ -979,7 +1057,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
              external_power_present_ ? 1 : 0);
     const bool defer_initial_refresh = scheduler_timer_wake_ || interactive_button_wake ||
                                        restore_retained_frame || quiet_recovery;
-    rawdraw_ui_manager_->Init(lcd, [this, lcd](const rawdraw::Rect&, ui::RefreshIntent intent) {
+    rawdraw_ui_manager_->Init(lcd, [this, lcd](const rawdraw::Rect&, ui::RefreshIntent intent, bool page_change) {
         if (intent != ui::RefreshIntent::FullColor) {
             // Buttons, menus and cursor movement keep the low-latency path.
             // Photo/content changes recover after 10 s; menu-only operations
@@ -993,7 +1071,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
             auto menu = Menu::Outside;
             if (rawdraw_ui_manager_->MenuFrameActive())
                 menu = intent == ui::RefreshIntent::FastBwMenuEntry ? Menu::Entry : Menu::Navigation;
-            lcd->RequestFastBwRefresh(recovery_mode, menu);
+            lcd->RequestFastBwRefresh(recovery_mode, menu, page_change);
         } else {
             // Slideshow, sleep and date rollover draw native color directly.
             lcd->RequestUrgentFullRefresh();
@@ -1057,6 +1135,11 @@ void Application::Initialize(bool display_stall_recovery_boot,
             if (down_wake) rawdraw_ui_manager_->HandleInput({rawdraw::ButtonEvent::kDownLongPress});
             else rawdraw_ui_manager_->SwitchPage(ui::RawDrawPageId::VoiceMemos);
         } else if (planner_home_) {
+            // Rebuild the planner the commit left first. If it is still what
+            // the glass shows, the fast refresh plans from it: the wake key
+            // costs a ~1.5 s single instead of a ~5.5 s takeover pair, and the
+            // BOOT baseline below skips a 23 s repaint of identical pixels.
+            rawdraw_ui_manager_->RestoreHomeState(retained_photo_index, retained_fullscreen, false);
             // BOOT 唤醒时先显示当前清单，避免勾选休眠期间被替换的事项。
             const bool changed = down_wake && rawdraw_ui_manager_->HandleInput(wake_event);
             if (!changed) rawdraw_ui_manager_->PresentBootBaseline();
@@ -1114,6 +1197,15 @@ void Application::Initialize(bool display_stall_recovery_boot,
                          rawdraw::SettingsItemType::Action, false, [sr]() {
             const int next = reminder::NextHoldSeconds(reminder::HoldSeconds());
             if (reminder::SetHoldSeconds(next)) sr->UpdateItem(kSettingsReminderHoldIndex, ReminderHoldLabel(next));
+        }});
+        // From this time today's day view also lists tomorrow; the planner
+        // redraws (or a sleeping one wakes) at that minute.
+        items.push_back({"明日待办", NextDayLabel(rawdraw::NextDayFromMinute()), nullptr,
+                         rawdraw::SettingsItemType::Action, false, [sr]() {
+            const auto& choices = rawdraw::kNextDayChoices;
+            const auto at = std::find(std::begin(choices), std::end(choices), rawdraw::NextDayFromMinute());
+            const int next = at == std::end(choices) || at + 1 == std::end(choices) ? choices[0] : at[1];
+            if (rawdraw::SetNextDayFromMinute(next)) sr->UpdateItem(kSettingsNextDayIndex, NextDayLabel(next));
         }});
         items.push_back({"日历同步", outlook::Status(), nullptr, rawdraw::SettingsItemType::Action, false,
                          [this]() { RequestOutlookSync(); }});
@@ -1188,7 +1280,7 @@ void Application::Initialize(bool display_stall_recovery_boot,
              {std::pair{kSettingsRestartIndex, "重启"}, std::pair{kSettingsTimeZoneIndex, "时区"},
               std::pair{kSettingsReminderSoundIndex, "待办提醒"},
               std::pair{kSettingsReminderVolumeIndex, "提醒音量"},
-              std::pair{kSettingsReminderHoldIndex, "提醒屏停留"},
+              std::pair{kSettingsReminderHoldIndex, "提醒屏停留"}, std::pair{kSettingsNextDayIndex, "明日待办"},
               std::pair{kSettingsSlideshowIndex, "轮播间隔"}, std::pair{kSettingsOutlookIndex, "日历同步"},
               std::pair{kSettingsOfficialIndex, "待办同步"}, std::pair{kSettingsNetworkSyncIndex, "定时联网"},
               std::pair{kSettingsWifiIndex, "Wi-Fi"}, std::pair{kSettingsHttpServerIndex, "网页管理"},
@@ -2375,8 +2467,11 @@ void Application::CommitLowPowerSleep() {
     const int64_t due=committed_metadata.snapshot.board_deadline;
     if(committed_metadata.contract.restore_kind==ui::PersistentRestoreKind::Planner && due>0 && display_invalidation_seconds>0)
         display_invalidation_seconds=std::min<int64_t>(display_invalidation_seconds,std::max<int64_t>(1,due-time(nullptr)));
-    ESP_LOGI(kTag, "Calculated display invalidation deadline: %d seconds",
-             display_invalidation_seconds);
+    // Wall-clock targets in deep-sleep timer seconds (common/rc_drift.h).
+    const int64_t rc_ppm = RcPerWallPpm();
+    display_invalidation_seconds = rc_drift::WallToRcSeconds(display_invalidation_seconds, rc_ppm);
+    ESP_LOGI(kTag, "Calculated display invalidation deadline: %d seconds (rc %ld ppm)",
+             display_invalidation_seconds, static_cast<long>(rc_ppm));
 
     const int slideshow_remaining = SecondsUntilSlideshow();
     const int sync_remaining = WifiEnabled()
@@ -2399,7 +2494,9 @@ void Application::CommitLowPowerSleep() {
         consider_deadline(slideshow_remaining);
         consider_deadline(sync_remaining == 0 ? 1 : sync_remaining);
         consider_deadline(display_invalidation_seconds);
-        consider_deadline(reminder::NextWakeSeconds());
+        // A little early: a reminder within kReminderWaitSeconds keeps the
+        // device up, while a late wake would speak it late.
+        consider_deadline(rc_drift::WallToRcSeconds(reminder::NextWakeSeconds(), rc_ppm, 2));
     }
 
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
@@ -2474,6 +2571,7 @@ void Application::CommitLowPowerSleep() {
     // Shut down the rails only after all users (display, Wi-Fi, audio and NFC)
     // have become idle. Per-pin holds already configured by the board BSP are
     // then made effective throughout deep sleep on ESP32-S3.
+    StampRcDriftCommit();
     ZectrixPrepareForDeepSleep();
     gpio_deep_sleep_hold_en();
     vTaskDelay(pdMS_TO_TICKS(50));

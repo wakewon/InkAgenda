@@ -30,8 +30,12 @@ c++ -std=c++20 -fsanitize=address,undefined -pthread \
 Coverage includes all 21,824 glyphs, day/week/month selection and completion,
 in-place checks and undo through fast redraws, newest-first settlement at color recovery,
 and overdue completions crossing week and month boundaries,
-cross-day deduplication, unfocused page entry, long-UP deselection, idle return to today,
-deadline extension, disappearing tasks, empty lists, settings focus, help rendering and
+cross-day deduplication, unfocused page entry, long-UP deselection and return to today, idle
+ending date browsing while keeping the date turned to, page changes (flips, views, results) versus
+differential cursor moves, voice results returning to the browsed date,
+deadline extension, disappearing tasks, empty lists, the evening next-day section (time order,
+no duplicate of a range across midnight, the cursor kept to today's rows, the redraw deadline at the
+chosen minute), settings focus, help rendering and
 single / grouped reminders with long titles and cross-year end times. Month grids cover
 four to six weeks, centered single- and double-digit dates, the 9-to-9+ count
 threshold, highlighted dates and both display palettes.
@@ -149,11 +153,20 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 
 Coverage: full-width 32-byte SSIDs and 64-digit hexadecimal PSKs, UTF-8 names,
 open networks, invalid credential lengths, fragmented HTTP bodies, receive
-errors, and JSON escaping for quotes, backslashes and long names.
+errors, and JSON escaping for quotes, backslashes and long names. It also
+drives `provisioning::Tracker` (`provision_state.h`), the asynchronous
+credential test behind `/submit` and `/provision_status`: a submit while a test
+runs is refused, a failed attempt can be retried, results of an earlier attempt
+or portal session are dropped, and the portal is left exactly once, by the
+success page or the fallback only after the credentials were saved, never by a
+late exit from an earlier session.
 
 Hardware validation remains required: provision on a 2.4 GHz network, reboot
 and reconnect, retry after a wrong password, test a slow DHCP server, and
-verify that credentials survive reboot. The device obtains the household
+verify that credentials survive reboot. Provision once through a router on a
+channel other than the hotspot's (the hotspot follows the router there) and
+check that the phone reaches the success page and the device leaves setup by
+itself, within 15 s even if the phone dropped off the hotspot. The device obtains the household
 address and gateway via DHCP; the router need not use `192.168.0.1`.
 The configuration hotspot uses `192.168.4.1`; same-subnet AP/STA conflicts
 and WPA3/router-specific compatibility are not addressed by these tests.
@@ -280,7 +293,7 @@ c++ -std=c++20 -fsanitize=address,undefined -pthread -DPLANNER_DIRECTORY='"."' \
 /tmp/n4-agenda-test
 ```
 
-The Dida fixture covers server-assigned IDs, a lost create response, a failed ID lookup, multiple candidates, and later items in the same queue. It also covers completion readback, preservation of a local time range when the service returns only the due time, remote rescheduling and soft-deleted tasks.
+The Dida fixture covers server-assigned IDs, a lost create response, a failed ID lookup, multiple candidates, and later items in the same queue. It also covers completion readback, remote rescheduling and soft-deleted tasks. Its fake service keeps only `dueDate`, like a free account: a range is sent as its start with an on-time reminder and its end as the last line of the notes (the official service's syntax), an end changed in those notes on a phone comes back, an end point left by earlier firmware moves to the start without undoing a title changed on the phone, and with the membership option a range is written whole -- or, when the account still collapses it, moved to its start at once.
 
 ### Independent migration of existing items
 

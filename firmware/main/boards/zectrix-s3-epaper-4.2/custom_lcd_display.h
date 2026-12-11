@@ -77,10 +77,14 @@ public:
     // with the vendor RAM waveform, then schedule a standard full-color
     // recovery after the idle timeout. (The name predates the black/yellow
     // waveform; callers and intents keep it.)
+    // `preflash`: a manual change of most of the screen. If the glass still
+    // holds native white or red, the update starts with the black/yellow
+    // inverse/restore pair, so the new page does not read through the old one.
     void RequestFastBwRefresh(
         ssd2683_fast_bw::RecoveryMode recovery_mode =
             ssd2683_fast_bw::RecoveryMode::Quality,
-        ssd2683_fast_bw::MenuFrame menu = ssd2683_fast_bw::MenuFrame::Outside);
+        ssd2683_fast_bw::MenuFrame menu = ssd2683_fast_bw::MenuFrame::Outside,
+        bool preflash = false);
     // The async SSD2683 path snapshots the framebuffer, so navigation can keep
     // updating/queuing the latest frame while a fast waveform is in progress.
     bool AllowsInputDuringRefresh() const;
@@ -165,6 +169,10 @@ private:
     uint8_t *fast_by_state_  = nullptr;
     uint8_t *fast_by_target_ = nullptr;
     std::atomic<bool> fast_by_cache_valid_{false};
+    // Every pixel a fast waveform has left in black/yellow since the last
+    // colour refresh lies inside this window. fast_by_glass_ cannot tell a
+    // fast black or yellow from a native one, so it is tracked separately.
+    ssd2683_fast_bw::ColorWindow fast_debt_;
     uint32_t fast_by_singles_since_pair_ = 0;
     int64_t fast_by_last_start_us_ = 0;
     uint32_t fast_by_last_waveform_ms_ = 0;
@@ -196,6 +204,11 @@ private:
     void EPD_ReadBytes(uint8_t *buf, size_t len);
     void EPD_PowerOn();
     void EPD_PowerOff();
+    // Every panel line low and pad-held while 3V3_EPD is off; undone by the
+    // next EPD_PowerOn(), which routes MOSI/SCK back to the SPI peripheral.
+    void ParkPanelPins();
+    void ReleasePanelPins();
+    bool panel_pins_parked_ = false;
     void EPD_SendData(uint8_t data);
     void EPD_SendCommand(uint8_t command);
     void writeBytes(uint8_t *buf,int len);
@@ -205,15 +218,22 @@ private:
     void EPD_SetWindows(uint16_t Xstart, uint16_t Ystart, uint16_t Xend, uint16_t Yend);
     void EPD_SetCursor(uint16_t Xstart, uint16_t Ystart);
     void EPD_TurnOnDisplay();
+    // Standard full-colour waveform over `win` only (PTLW partial mode),
+    // from tx_buf. See ssd2683_fast_bw::ColorWindow.
+    void EPD_DisplayWindow(const ssd2683_fast_bw::ColorWindow &win);
     // Black/yellow RAM-waveform fast path (vendor epaper_refresh_demo).
     bool EPD_InitFastBy();
     bool EPD_RunFastByWaveform(const uint8_t *old_mask, const uint8_t *new_mask,
                                const char *step);
     void EPD_AbortFastBy();
-    bool RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool menu_entry);
+    bool RunFastByRefresh(const char **plan_name, uint32_t *changed_pixels, bool preflash_requested);
     // After a full-colour waveform: make the frame the fast refresh's
     // starting state, white and red included.
     void AdoptFullColorFrameAsFastState();
+    // The same for a frame known to be on glass in native colour without
+    // having been drawn this boot (a deep-sleep wake). Caller holds dirty_mutex
+    // while no frame is in flight.
+    void AdoptGlassFrameAsFastStateLocked(const uint8_t* frame);
     void BuildFastByMask(const uint8_t *semantic, uint8_t *mask) const;
     void EPD_TurnOnDisplayPart();
     void EPD_SetFullWindowAndCounter(); // ***关键：恢复全屏窗口+计数器***
@@ -246,7 +266,7 @@ private:
     bool force_full_refresh_ = false;
     bool fast_bw_refresh_requested_ = false;
     ssd2683_fast_bw::MenuRefreshWindow menu_refresh_window_;  // protected by dirty_mutex
-    bool menu_preflash_requested_ = false;  // sticky until the next framebuffer snapshot
+    bool preflash_requested_ = false;  // sticky until the next framebuffer snapshot
     // The recovery only has something to restore if a FAST_BW refresh actually
     // ran. Without this, any UI change small enough to be skipped still armed
     // the timer, so an idle device ran a full-color waveform every time the
